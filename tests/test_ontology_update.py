@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import os
+import socket
+import threading
 from contextlib import closing
 from pathlib import Path
 
@@ -11,7 +13,9 @@ import pytest
 from typer.testing import CliRunner
 
 from labdata import _slurm
+from labdata._http import HttpTransport
 from labdata.cli import app
+from labdata.exceptions import DownloadError
 from labdata.ontology import Reason, Term, lifecycle, open_ontology_store, paths, tables
 from labdata.ontology import fetch as fetch_mod
 from labdata.ontology import vocabularies as vocab_mod
@@ -435,3 +439,50 @@ def test_a_held_lock_is_taken_from_a_gone_owner_and_refused_while_one_lives(
         assert refusal in result.output
         assert web.calls == []
         assert not paths.STATUS.at(root).exists()
+
+
+def _cutting_server(cuts: int, body: bytes) -> tuple[socket.socket, int, list[int]]:
+    """Serve `body` under its full Content-Length, closing after half of it `cuts` times."""
+    server = socket.socket()
+    server.bind(("127.0.0.1", 0))
+    server.listen()
+    served: list[int] = []
+
+    def serve() -> None:
+        while True:
+            try:
+                conn, _ = server.accept()
+            except OSError:
+                return
+            with conn:
+                conn.recv(65536)
+                sent = body[: len(body) // 2] if len(served) < cuts else body
+                head = b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % len(body)
+                conn.sendall(head + sent)
+                served.append(len(sent))
+
+    threading.Thread(target=serve, daemon=True).start()
+    return server, server.getsockname()[1], served
+
+
+@pytest.mark.parametrize(("cuts", "saved"), [(1, True), (fetch_mod._TRIES, False)])
+def test_a_download_cut_short_is_tried_again_and_never_saved_short(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cuts: int, saved: bool
+) -> None:
+    monkeypatch.setattr(fetch_mod, "_sleep", lambda _s: None)
+    body = b"format-version: 1.2\n" + b"[Term]\nid: X:1\nname: a\n" * 2000
+    server, port, served = _cutting_server(cuts, body)
+    dest = tmp_path / "x.obo"
+    transport = HttpTransport()
+    try:
+        if saved:
+            fetch_mod.download(f"http://127.0.0.1:{port}/x.obo", dest, transport=transport)
+            assert dest.read_bytes() == body
+        else:
+            with pytest.raises(DownloadError):
+                fetch_mod.download(f"http://127.0.0.1:{port}/x.obo", dest, transport=transport)
+            assert not dest.exists()
+    finally:
+        transport.close()
+        server.close()
+    assert served[0] < len(body)

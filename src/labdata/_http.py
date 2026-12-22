@@ -14,7 +14,7 @@ import time
 import urllib.parse
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import AbstractContextManager, contextmanager
-from typing import Protocol
+from typing import Any, Protocol
 
 # Bound at import, so tests that stub the client's backoff sleep keep the real pacing.
 _sleep = time.sleep
@@ -172,6 +172,32 @@ class _Conns(dict[tuple[str, str], http.client.HTTPConnection]):
             conn.close()
 
 
+class _Whole:
+    """A response whose chunked reads raise when the server closes before its Content-Length.
+
+    ``http.client`` raises ``IncompleteRead`` for a short ``read()``, but a short ``read(amt)``
+    returns ``b""`` as if the body had ended, so a caller reading in chunks would keep a cut file.
+    """
+
+    def __init__(self, response: http.client.HTTPResponse) -> None:
+        self._response = response
+        self.status = response.status
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._response, name)
+
+    def getheader(self, name: str) -> str | None:
+        """Return one response header."""
+        return self._response.getheader(name)
+
+    def read(self, amt: int | None = None) -> bytes:
+        """Read up to ``amt`` bytes; raise ``IncompleteRead`` if the body ends early."""
+        data = self._response.read(amt)
+        if amt and not data and self._response.length:
+            raise http.client.IncompleteRead(b"", self._response.length)
+        return data
+
+
 class HttpTransport:
     """HTTP over connections kept open between requests, one per thread and host."""
 
@@ -213,7 +239,7 @@ class HttpTransport:
         try:
             conn.request(method, path, body=body, headers=dict(headers))
             response = conn.getresponse()
-            yield response
+            yield _Whole(response)
         finally:
             # A body left unread, or a server that asked to close, makes the connection
             # unusable; a reply read in full keeps it, a 404 included.
